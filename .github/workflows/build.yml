@@ -1,0 +1,76 @@
+name: Build and Push Docker Image
+
+on:
+  schedule:
+    # Run daily at 00:00 UTC
+    - cron: "0 0 * * *"
+
+env:
+  TARGET: ${{ github.event.inputs.target || vars.TARGET }}
+  ENTRY: ${{ github.event.inputs.entry || vars.ENTRY }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment: Build Runner
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate configuration
+        run: |
+          if [ -z "${{ env.TARGET }}" ]; then
+            echo "::error::TARGET is not set. Add it as a repository/environment variable or provide it via workflow_dispatch."
+            exit 1
+          fi
+          if [ -z "${{ env.ENTRY }}" ]; then
+            echo "::error::ENTRY is not set. Add it as a repository/environment variable or provide it via workflow_dispatch."
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: latest
+
+      - name: Get latest version
+        id: get-version
+        run: |
+          VERSION=$(curl -s https://pypi.org/pypi/${{ env.TARGET }}/json \
+            | python3 -c "import sys, json; print(json.load(sys.stdin)['info']['version'])")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USER }}
+          password: ${{ secrets.DOCKER_PW }}
+
+      - name: Check for new version
+        id: check-version
+        run: |
+          IMAGE="${{ secrets.DOCKER_USER }}/${{ env.TARGET }}-${{ env.ENTRY }}:v${{ steps.get-version.outputs.version }}"
+          if docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Image $IMAGE already exists on Docker Hub. Skipping build."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Image $IMAGE not found. Will build."
+          fi
+
+      - name: Build and push Docker image
+        if: steps.check-version.outputs.exists == 'false'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            TARGET=${{ env.TARGET }}
+            ENTRY=${{ env.ENTRY }}
+          tags: |
+            ${{ secrets.DOCKER_USER }}/${{ env.TARGET }}-${{ env.ENTRY }}:latest
+            ${{ secrets.DOCKER_USER }}/${{ env.TARGET }}-${{ env.ENTRY }}:v${{ steps.get-version.outputs.version }}
